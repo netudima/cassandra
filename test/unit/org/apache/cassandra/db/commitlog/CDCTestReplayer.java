@@ -19,11 +19,9 @@ package org.apache.cassandra.db.commitlog;
 
 import java.io.IOException;
 
-import org.apache.cassandra.io.util.File;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -45,7 +43,9 @@ public class CDCTestReplayer extends CommitLogReplayer
 
     public void examineCommitLog() throws IOException
     {
-        replayFiles(new File(DatabaseDescriptor.getCommitLogLocation()).tryList());
+        // Replay only the segments left over from before the commit log restart. The segments of the running
+        // commit log can be discarded and deleted concurrently (e.g. by a table drop), so they must not be listed.
+        replayFiles(CommitLog.instance.getUnmanagedFiles());
     }
 
     private class CommitLogTestReader extends CommitLogReader
