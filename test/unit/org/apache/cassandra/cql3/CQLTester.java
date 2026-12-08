@@ -42,11 +42,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -178,6 +181,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JMXServerUtils;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
 
@@ -286,6 +290,9 @@ public abstract class CQLTester
     private List<String> types = new ArrayList<>();
     private List<String> functions = new ArrayList<>();
     private List<String> aggregates = new ArrayList<>();
+
+    // Asynchronous cleanups scheduled by afterTest which may still be running
+    private static final Queue<Future<?>> pendingCleanups = new ConcurrentLinkedQueue<>();
 
     private User user;
 
@@ -490,7 +497,8 @@ public abstract class CQLTester
         user = null;
 
         // We want to clean up after the test, but dropping a table is rather long so just do that asynchronously
-        ScheduledExecutors.optionalTasks.execute(new Runnable()
+        pendingCleanups.removeIf(Future::isDone);
+        pendingCleanups.add(ScheduledExecutors.optionalTasks.submit(new Runnable()
         {
             public void run()
             {
@@ -536,7 +544,22 @@ public abstract class CQLTester
                     throw new RuntimeException(e);
                 }
             }
-        });
+        }));
+    }
+
+    /**
+     * Waits for the asynchronous cleanups (table drops etc.) scheduled by {@link #afterTest()} of the previous tests.
+     * A failed cleanup is logged by the executor and is not rethrown.
+     */
+    protected static void awaitPendingCleanups(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        Future<?> cleanup;
+        while ((cleanup = pendingCleanups.peek()) != null)
+        {
+            if (!cleanup.await(timeout, unit))
+                throw new TimeoutException("Timed out waiting for the asynchronous cleanup of a previous test");
+            pendingCleanups.remove(cleanup);
+        }
     }
 
     protected void resetSchema() throws Throwable

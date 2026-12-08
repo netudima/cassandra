@@ -39,7 +39,6 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -67,9 +66,9 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
     public void beforeTest() throws Throwable
     {
         CommitLog.instance.start();
-        // CQLTester#afterTest drops the tables of the previous test asynchronously on optionalTasks. Wait for it,
-        // after the commit log is started, so the drop (which recycles commit log segments) can't overlap this test.
-        ScheduledExecutors.optionalTasks.submit(() -> {}).get(1, TimeUnit.MINUTES);
+        // CQLTester#afterTest drops the tables of the previous test asynchronously. Wait for it, after the commit log
+        // is started, so the drop (which recycles commit log segments) can't overlap this test.
+        awaitPendingCleanups(1, TimeUnit.MINUTES);
         super.beforeTest();
         ((CommitLogSegmentManagerCDC)CommitLog.instance.segmentManager).updateCDCTotalSize();
     }
