@@ -46,6 +46,8 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.commitlog.CommitLogSegment.CDCState;
 import org.apache.cassandra.exceptions.CDCWriteException;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 
 public class CommitLogSegmentManagerCDCTest extends CQLTester
@@ -66,9 +68,6 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
     public void beforeTest() throws Throwable
     {
         CommitLog.instance.start();
-        // CQLTester#afterTest drops the tables of the previous test asynchronously. Wait for it, after the commit log
-        // is started, so the drop (which recycles commit log segments) can't overlap this test.
-        awaitPendingCleanups(1, TimeUnit.MINUTES);
         super.beforeTest();
         ((CommitLogSegmentManagerCDC)CommitLog.instance.segmentManager).updateCDCTotalSize();
     }
@@ -76,6 +75,16 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
     @After
     public void afterTest() throws Throwable
     {
+        // Drop this test's tables synchronously, so the asynchronous cleanup scheduled by CQLTester#afterTest has
+        // nothing left to drop and can't recycle commit log segments while the next test is running.
+        // A drop writes to the commit log, so make sure it is running in case the test left it stopped.
+        CommitLog.instance.start();
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE);
+        if (keyspace != null)
+        {
+            for (TableMetadata table : keyspace.tables)
+                schemaChange(String.format("DROP TABLE IF EXISTS %s.%s", KEYSPACE, table.name));
+        }
         super.afterTest();
         // free up (a lot of) diskspace by deleting commitlog and cdc_raw after each test method
         CommitLog.instance.stopUnsafe(true);
@@ -152,6 +161,20 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
             cdcMgr.updateCDCTotalSize();
             expectCurrentCDCState(CDCState.PERMITTED);
         });
+    }
+
+    @Test
+    public void testRestartAllocatesFromNewSegment()
+    {
+        CommitLogSegment beforeRestart = CommitLog.instance.segmentManager.allocatingFrom();
+        CommitLog.instance.stopUnsafe(true);
+        CommitLog.instance.start();
+
+        // stopUnsafe deleted the segment, so allocating from it again would e.g. make CDC hard-link a deleted file
+        // when permitting it
+        CommitLogSegment afterRestart = CommitLog.instance.segmentManager.allocatingFrom();
+        Assert.assertNotSame(beforeRestart, afterRestart);
+        Assert.assertTrue("Segment file does not exist: " + afterRestart.logFile, afterRestart.logFile.exists());
     }
 
     @Test

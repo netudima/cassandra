@@ -156,8 +156,11 @@ public abstract class AbstractCommitLogSegmentManager
 
         AllocatorRunnable allocator = new AllocatorRunnable();
         executor = executorFactory().infiniteLoop("COMMIT-LOG-ALLOCATOR", allocator, SAFE, NON_DAEMON, SYNCHRONIZED);
-        // for simplicity, ensure the first segment is allocated before continuing
-        advanceAllocatingFrom(null);
+        // for simplicity, ensure the first segment is allocated before continuing. On a restart after stopUnsafe,
+        // allocatingFrom still refers to the last segment of the previous run, which is already closed and discarded,
+        // so switch away from it, but without archiving it as advanceAllocatingFrom would
+        switchAllocatingFrom(allocatingFrom);
+        commitLog.requestExtraSync();
     }
 
     class AllocatorRunnable implements Interruptible.Task
@@ -295,13 +298,37 @@ public abstract class AbstractCommitLogSegmentManager
     @DontInline
     void advanceAllocatingFrom(CommitLogSegment old)
     {
+        if (!switchAllocatingFrom(old))
+            return;
+
+        if (old != null)
+        {
+            // Now we can run the user defined command just after switching to the new commit log.
+            // (Do this here instead of in the recycle call so we can get a head start on the archive.)
+            commitLog.archiver.maybeArchive(old);
+
+            // ensure we don't continue to use the old file; not strictly necessary, but cleaner to enforce it
+            old.discardUnusedTail();
+        }
+
+        // request that the CL be synced out-of-band, as we've finished a segment
+        commitLog.requestExtraSync();
+    }
+
+    /**
+     * Makes the next prepared segment the one we allocate from, but only if it is currently the segment provided.
+     *
+     * @return false if allocatingFrom was not {@code old}, i.e. another thread has already switched away from it
+     */
+    private boolean switchAllocatingFrom(CommitLogSegment old)
+    {
         while (true)
         {
             synchronized (this)
             {
                 // do this in a critical section so we can maintain the order of segment construction when moving to allocatingFrom/activeSegments
                 if (allocatingFrom != old)
-                    return;
+                    return false;
 
                 // If a segment is ready, take it now, otherwise wait for the management thread to construct it.
                 if (availableSegment != null)
@@ -319,19 +346,7 @@ public abstract class AbstractCommitLogSegmentManager
 
         // Signal the management thread to prepare a new segment.
         wakeManager();
-
-        if (old != null)
-        {
-            // Now we can run the user defined command just after switching to the new commit log.
-            // (Do this here instead of in the recycle call so we can get a head start on the archive.)
-            commitLog.archiver.maybeArchive(old);
-
-            // ensure we don't continue to use the old file; not strictly necessary, but cleaner to enforce it
-            old.discardUnusedTail();
-        }
-
-        // request that the CL be synced out-of-band, as we've finished a segment
-        commitLog.requestExtraSync();
+        return true;
     }
 
     void awaitAvailableSegment(CommitLogSegment currentAllocatingFrom)
