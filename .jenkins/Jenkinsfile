@@ -437,7 +437,7 @@ def build(command, cell) {
               }
             }
           } finally {
-            cleanAgent(cell.step)
+            cleanAgent(cell.step, true)
           }
         }
       }
@@ -471,9 +471,6 @@ def test(command, cell) {
                   buildJVMDTestJars(cell, script_vars, logfile)
                   script_vars = "${script_vars} docker_timeout_hours=\"${command.timeout_hours}\""
                   def status = sh label: "RUNNING TESTS ${cell.step}...", script: filterConsoleOutput("${script_vars} .build/docker/run-tests.sh -a ${cell.step} -c '${cell.split}/${splits}' -j ${cell.jdk} 2>&1 | tee >( xz -c > build/${logfile} )"), returnStatus: true
-                  dir("build") {
-                    archiveArtifacts artifacts: "${logfile}", fingerprint: true
-                  }
                   if (0 != status) { error("Stage ${cell.step}${cell_suffix} failed with exit status ${status}") }
                 } catch (exc) {
                   outcome = "failed"
@@ -490,18 +487,14 @@ def test(command, cell) {
                     error("Retryable interruption: ${descriptions.join(', ')}")
                   }
                   throw exc
-                } finally {
-                    def duration = System.currentTimeMillis() - timer
-                    def formattedTime = String.format("%tT.%tL", duration, duration)
-                    echo "Time ${cell.step}${cell_suffix}: ${formattedTime}"
                 }
               }
             } finally {
-              recordCellTime(cell, cell_suffix, splits, command.timeout_hours, System.currentTimeMillis() - timer, outcome)
+              recordCellTime(cell, cell_suffix, logfile, splits, command.timeout_hours, System.currentTimeMillis() - timer, outcome)
             }
             processResults(cell, cell_suffix, logfile, splits)
           } finally {
-            cleanAgent(cell.step)
+            cleanAgent(cell.step, true)
           }
         }
       }
@@ -608,50 +601,58 @@ def copyToNightlies(sourceFiles, remoteDirectory='') {
   }
 }
 
-def cleanAgent(job_name) {
-  // get any public IP which is more helpful correlating back to the cloud instance
-  sh script: 'hostname; curl -sm 10 ifconfig.me', returnStatus: true
+// One best-effort sh step: the controller processes a build's steps serially, and over a thousand cells issue
+// enough of them to make that the build's bottleneck.
+// report: log the agent's disk usage as the run left it, so only when called after the run.
+def cleanAgent(job_name, report = false) {
   def agentScriptsUrl = "https://raw.githubusercontent.com/apache/cassandra-builds/trunk/jenkins-dsl/agent_scripts/"
+  // get any public IP which is more helpful correlating back to the cloud instance
+  def script = """#!/bin/bash
+      set +e
+      hostname ; curl -sm 10 ifconfig.me ; echo
+    """
   if (isCanonical()) {
-    cleanAgentDocker(job_name, agentScriptsUrl)
+    script += cleanAgentDockerScript(agentScriptsUrl)
   }
-  logAgentInfo(job_name, agentScriptsUrl)
-  cleanWs()
+  if (report) {
+    script += logAgentInfoScript(agentScriptsUrl)
+  }
   if (isCanonical()) {
     // in the workspace prune any abandoned or uncleaned builds (CASSANDRA-20436)
-    sh label: "prune abandoned and uncleaned workspace builds files...", script: """#!/bin/bash
-        set +e
-        find /home/jenkins/jenkins-*/workspace/ -mindepth 2 -maxdepth 2 -type d -regextype posix-extended -regex '.*/[0-9]+' -mtime +31 -print -exec rm -rf {} +
+    script += """
+      find /home/jenkins/jenkins-*/workspace/ -mindepth 2 -maxdepth 2 -type d -regextype posix-extended -regex '.*/[0-9]+' -mtime +31 -print -exec rm -rf {} +
     """
   }
+  sh label: "cleaning agent for '${job_name}' on ${NODE_NAME}...", script: script, returnStatus: true
+  if (report && isCanonical()) {
+    copyToNightlies("*-disk-usage-stats.txt", "cassandra/ci-cassandra.apache.org/agents/${NODE_NAME}/disk-usage/")
+  }
+  cleanWs()
 }
 
-def cleanAgentDocker(job_name, agentScriptsUrl) {
+def cleanAgentDockerScript(agentScriptsUrl) {
   // we don't expect any build to have been running for longer than maxBuildHours
   def maxBuildHours = 12
-  sh label: "Pruning docker for '${job_name}' on ${NODE_NAME}...", script: """#!/bin/bash
-      set +e
+  return """
       wget -q ${agentScriptsUrl}/docker_image_pruner.py
       wget -q ${agentScriptsUrl}/docker_agent_cleaner.sh
       bash docker_agent_cleaner.sh ${maxBuildHours}
     """
 }
 
-def logAgentInfo(job_name, agentScriptsUrl) {
+def logAgentInfoScript(agentScriptsUrl) {
   // post-run remaining build/ and docker usage. used to validate the agents' ephemeral-storage budget
-  sh label: "log build usage...", script: """
-      { set +x; } 2>/dev/null
-      du -sh ${WORKSPACE}/build/m2 ${WORKSPACE}/build/tmp ${WORKSPACE}/build/test ${WORKSPACE}/build 2>/dev/null || true
-      df -h / || true
+  def script = """
+      du -sh ${WORKSPACE}/build/m2 ${WORKSPACE}/build/tmp ${WORKSPACE}/build/test ${WORKSPACE}/build 2>/dev/null
+      df -h /
     """
   if (isCanonical()) {
-    sh label: "running agent_report.sh for disk usage stats (and more)...", script: """#!/bin/bash
-        set +e -o pipefail
-        wget -q ${agentScriptsUrl}/agent_report.sh
-        bash -x agent_report.sh | tee -a \$(date +"%Y%m%d%H%M")-disk-usage-stats.txt
-      """
-    copyToNightlies("*-disk-usage-stats.txt", "cassandra/ci-cassandra.apache.org/agents/${NODE_NAME}/disk-usage/")
+    script += """
+      wget -q ${agentScriptsUrl}/agent_report.sh
+      bash -x agent_report.sh | tee -a \$(date +"%Y%m%d%H%M")-disk-usage-stats.txt
+    """
   }
+  return script
 }
 
 def _stash(cell) {
@@ -674,11 +675,13 @@ def _stash(cell) {
 //
 // outcome is ok, timeout, or failed.  A timed-out cell's duration is its deadline and so a lower bound, and a
 // failed cell's may be short because the failure ended it.
-def recordCellTime(cell, cell_suffix, splits, timeout_hours, duration_ms, outcome) {
+//
+// The cell's stage log is archived with it, so a failed cell keeps its log too.
+def recordCellTime(cell, cell_suffix, logfile, splits, timeout_hours, duration_ms, outcome) {
   try {
     dir("build") {
       writeCellTime(cell, cell_suffix, splits, timeout_hours, duration_ms, outcome)
-      archiveArtifacts artifacts: "test/cell-times/**", fingerprint: true
+      archiveArtifacts artifacts: "test/cell-times/**,${logfile}", fingerprint: true
     }
   } catch (hudson.AbortException | IOException exc) {
     echo "no cell time recorded for ${cell.step}${cell_suffix}: ${exc}"
@@ -687,11 +690,10 @@ def recordCellTime(cell, cell_suffix, splits, timeout_hours, duration_ms, outcom
 
 def processResults(cell, cell_suffix, logfile, splits) {
   dir("build") {
-    organiseTestResultFiles(cell, cell_suffix)
+    // one step: see cleanAgent
+    sh label: "organise, check for oom kills and compress test result files...", script: organiseTestResultFilesScript(cell, cell_suffix) + debugOomKillerScript() + compressTestResultFilesScript()
     // microbench too: .build/sh/jmh-junit-report.py writes a failed benchmark as a failed test
     junit testResults: "test/**/TEST-*.xml,test/**/cqlshlib*.xml,test/**/nosetests*.xml"
-    debugOomKiller()
-    compressTestResultFiles()
     archiveArtifacts artifacts: "test/logs/**,test/**/TEST-*.xml.xz,test/**/cqlshlib*.xml.xz,test/**/nosetests*.xml.xz,test/**/jmh-result.json", fingerprint: true
     copyToNightlies("${logfile},test/logs/**,test/**/jmh-result.json", "${cell.step}/${cell.arch}/jdk${cell.jdk}/python${cell.python}/cython_${cell.cython}/" + "split_${cell.split}_${splits}".replace("/", "_"))
   }
@@ -699,13 +701,15 @@ def processResults(cell, cell_suffix, logfile, splits) {
 
 // The .tsv and the .suites of one cell, written in build/
 def writeCellTime(cell, cell_suffix, splits, timeout_hours, duration_ms, outcome) {
-  // Both files are written before organiseTestResultFiles: here test/output/ holds only this cell's results,
+  // Both files are written before organiseTestResultFilesScript: here test/output/ holds only this cell's results,
   // and one step later they are merged with the split gone from every path, so no report can say which cell
   // ran which test again.
   //
   // Aggregated by a testcase's classname. The cell's whole test time is recorded too, so
   // cell_balance.py can subtract it from the duration and state the setup time spent exactly.
+  def formattedTime = String.format("%tT.%tL", duration_ms, duration_ms)
   sh label: "recording cell time...", script: """
+      echo 'Time ${cell.step}${cell_suffix}: ${formattedTime}'
       mkdir -p test/cell-times
       suites='test/cell-times/${cell.step}${cell_suffix}.suites'
 
@@ -738,8 +742,8 @@ def writeCellTime(cell, cell_suffix, splits, timeout_hours, duration_ms, outcome
     """
 }
 
-def organiseTestResultFiles(cell, cell_suffix) {
-  sh label: "organise test result files...", script: """
+def organiseTestResultFilesScript(cell, cell_suffix) {
+  return """
       mkdir -p test/output/${cell.step}
       find test/output -type f -name "TEST*.xml" -execdir mkdir -p jdk_${cell.jdk}/${cell.arch} ';' -execdir mv {} jdk_${cell.jdk}/${cell.arch}/{} ';'
       find test/output -name cqlshlib.xml -execdir mv cqlshlib.xml ${cell.step}/cqlshlib${cell_suffix}.xml ';'
@@ -747,10 +751,10 @@ def organiseTestResultFiles(cell, cell_suffix) {
     """
 }
 
-def debugOomKiller() {
+def debugOomKillerScript() {
   // check if we had Linux OOM killer active within the test container which could kill forked JUnit JVM processes.
   // .build/docker/run-tests.sh saves the container's memory.events before the container is removed
-  sh label: "checking for oom kills...", script: """
+  return """
       { set +x; } 2>/dev/null
       for f in test/logs/memory_events_*.txt ; do
         [ -f "\${f}" ] || continue
@@ -762,12 +766,13 @@ def debugOomKiller() {
     """
 }
 
-def compressTestResultFiles() {
-  sh label: "compress test result files...", script: """${cpusShell}
+def compressTestResultFilesScript() {
+  return """${cpusShell}
       { set +x; } 2>/dev/null
       # -n64, not -n1: one xz per file is a fork and an exec for a few kilobytes, and 64 per process still
       # leaves more batches than parallel slots. cpus(), not nproc: see cpusShell.
-      find test/output -type f -name "*.xml" -print0 | xargs -0 -r -n64 -P"\$(cpus)" xz -f
+      # -k: junit reads the .xml files after this
+      find test/output -type f -name "*.xml" -print0 | xargs -0 -r -n64 -P"\$(cpus)" xz -kf
       echo "\$(find test/output -type f -name "*.xml.xz" | wc -l) test result files compressed"
     """
 }
