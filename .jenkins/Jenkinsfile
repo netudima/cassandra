@@ -276,20 +276,7 @@ def tasks() {
     split: (1..testSteps.values().splits.max()).toList()
   ]
 
-  def List _axes = getMatrixAxes(matrix_axes).findAll { axis ->
-    (isArchEnabled(axis['arch'])) && // skip disabled archs
-    (isJdkEnabled(axis['jdk'])) && // skip disabled jdks
-    (isStageEnabled(axis['step'])) && // skip disabled steps
-    !(axis['python'] != pythonDefault && 'cqlsh-test' != axis['step']) && // Use only python 3.8 for all tests but cqlsh-test
-    !(axis['cython'] != 'no' && 'cqlsh-test' != axis['step']) && // cython only for cqlsh-test, disable for others
-    !(axis['cython'] == 'yes' && (axis['python'] == '3.12' || axis['python'] == '3.13')) && // Skip cython for Python 3.12+ see CASSANDRA-21482
-    !(axis['jdk'] != javaVersionDefault && ('cqlsh-test' == axis['step'] || 'simulator-dtest' == axis['step'] || axis['step'].contains('dtest-upgrade'))) && // run cqlsh-test, simulator-dtest, *dtest-upgrade only with jdk11
-    !(axis['jdk'] != javaVersionPythonDtests && stepsMap[axis['step']]['python-dtest']) && // python dtests on one jdk, see javaVersionPythonDtests
-    // Disable splits for all but proper stages
-    !(axis['split'] > 1 && !stepsMap.findAll { entry -> entry.value.splits >= axis['split'] }.keySet().contains(axis['step'])) &&
-    // run only the build types on non-amd64
-    !(axis['arch'] != 'amd64' && !stepsMap.findAll { entry -> 'build' == entry.value.type }.keySet().contains(axis['step']))
-  }
+  def List _axes = filterMatrixAxes(getMatrixAxes(matrix_axes), stepsMap, javaVersionDefault, javaVersionPythonDtests)
 
   def Map tasks = [
     jars: [failFast: true],
@@ -305,6 +292,25 @@ def tasks() {
   }
 
   return cachedTasks = tasks
+}
+
+// NonCPS: interpreted by CPS, this filter of the quarter million axes combinations took minutes
+@NonCPS
+def List filterMatrixAxes(List axes, Map stepsMap, javaVersionDefault, javaVersionPythonDtests) {
+  return axes.findAll { axis ->
+    (isArchEnabled(axis['arch'])) && // skip disabled archs
+    (isJdkEnabled(axis['jdk'])) && // skip disabled jdks
+    (isStageEnabled(axis['step'])) && // skip disabled steps
+    !(axis['python'] != pythonDefault && 'cqlsh-test' != axis['step']) && // Use only python 3.8 for all tests but cqlsh-test
+    !(axis['cython'] != 'no' && 'cqlsh-test' != axis['step']) && // cython only for cqlsh-test, disable for others
+    !(axis['cython'] == 'yes' && (axis['python'] == '3.12' || axis['python'] == '3.13')) && // Skip cython for Python 3.12+ see CASSANDRA-21482
+    !(axis['jdk'] != javaVersionDefault && ('cqlsh-test' == axis['step'] || 'simulator-dtest' == axis['step'] || axis['step'].contains('dtest-upgrade'))) && // run cqlsh-test, simulator-dtest, *dtest-upgrade only with jdk11
+    !(axis['jdk'] != javaVersionPythonDtests && stepsMap[axis['step']]['python-dtest']) && // python dtests on one jdk, see javaVersionPythonDtests
+    // Disable splits for all but proper stages
+    !(axis['split'] > 1 && !stepsMap.findAll { entry -> entry.value.splits >= axis['split'] }.keySet().contains(axis['step'])) &&
+    // run only the build types on non-amd64
+    !(axis['arch'] != 'amd64' && !stepsMap.findAll { entry -> 'build' == entry.value.type }.keySet().contains(axis['step']))
+  }
 }
 
 @NonCPS
@@ -353,14 +359,17 @@ def isCanonical() {
   return "${JENKINS_URL}".contains("ci-cassandra.apache.org")
 }
 
+@NonCPS
 def isStageEnabled(stage) {
   return "jar" == stage || pipelineProfiles()[params.profile]?.contains(stage) || ("custom" == params.profile && stage ==~ params.profile_custom_regexp)
 }
 
+@NonCPS
 def isArchEnabled(arch) {
   return params.architecture == arch || "all" == params.architecture
 }
 
+@NonCPS
 def isJdkEnabled(jdk) {
   return !params.jdk?.trim() || params.jdk.trim() == jdk
 }
@@ -508,7 +517,52 @@ def fetchSource(stage, arch, jdk) {
     checkout changelog: false, scm: scmGit(branches: [[name: params.branch ?: 'trunk']], extensions: [cloneOption(depth: 1, noTags: true, reference: '', shallow: true)], userRemoteConfigs: [[url: params.repository]])
     sh "mkdir -p build/stage-logs"
   } else {
-    unstash name: "${arch}_${jdk}"
+    unstashCached("${arch}_${jdk}")
+  }
+}
+
+// The cells of a build on an agent share a copy of each stash in the build's directory, so the controller sends
+// a stash once per agent instead of once per cell. Only the canonical agents run many cells each.
+def unstashCached(name) {
+  def buildDir = "/${JOB_NAME}/${BUILD_NUMBER}/"
+  def i = env.WORKSPACE.indexOf(buildDir)
+  if (!isCanonical() || i < 0) {
+    unstash name: name
+    return
+  }
+  def cache = env.WORKSPACE.substring(0, i + buildDir.length()) + ".stash/${name}"
+  // exit 0: copied from the cache, 3: this cell fills the cache, other: unstash only
+  def status = sh label: "copying ${name} from the agent's stash cache...", returnStatus: true, script: """#!/bin/bash
+      cache='${cache}' ; claim='${cache}.claim'
+      mkdir -p "\$(dirname "\${cache}")" || exit 1
+      for i in \$(seq 1 120) ; do
+        if [ -d "\${cache}" ] ; then
+          cp -a "\${cache}/." . && exit 0
+          exit 1
+        fi
+        # a claim older than 10 minutes was left by a cell that failed to fill the cache
+        find "\${claim}" -maxdepth 0 -mmin +10 -exec rmdir {} \\; 2>/dev/null
+        mkdir "\${claim}" 2>/dev/null && exit 3
+        sleep 5
+      done
+      exit 4
+    """
+  if (0 == status) {
+    return
+  }
+  try {
+    unstash name: name
+  } catch (exc) {
+    if (3 == status) {
+      sh label: "releasing the ${name} stash cache claim...", script: "rmdir '${cache}.claim'", returnStatus: true
+    }
+    throw exc
+  }
+  if (3 == status) {
+    sh label: "caching ${name} on the agent...", returnStatus: true, script: """#!/bin/bash
+        tmp="\$(mktemp -d '${cache}.XXXXXX')" && { { cp -a ./. "\${tmp}/" && mv -T "\${tmp}" '${cache}' ; } || rm -rf "\${tmp}" ; }
+        rmdir '${cache}.claim'
+      """
   }
 }
 
@@ -621,6 +675,8 @@ def cleanAgent(job_name, report = false) {
     // in the workspace prune any abandoned or uncleaned builds (CASSANDRA-20436)
     script += """
       find /home/jenkins/jenkins-*/workspace/ -mindepth 2 -maxdepth 2 -type d -regextype posix-extended -regex '.*/[0-9]+' -mtime +31 -print -exec rm -rf {} +
+      # and the stash caches of builds that have finished (see unstashCached)
+      find /home/jenkins/jenkins-*/workspace/ -mindepth 3 -maxdepth 3 -type d -name .stash -mmin +1440 -print -exec rm -rf {} +
     """
   }
   sh label: "cleaning agent for '${job_name}' on ${NODE_NAME}...", script: script, returnStatus: true
