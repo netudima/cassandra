@@ -206,11 +206,14 @@ fi
 pushd ${cassandra_dir} >/dev/null
 
 # Optional lookup of Jenkins environment to see how many executors on this machine. `jenkins_executors=1` is used for anything non-jenkins.
-jenkins_executors=1
-if [[ ! -z ${JENKINS_URL+x} ]] && [[ ! -z ${NODE_NAME+x} ]] ; then
-    fetched_jenkins_executors=$(curl -s --retry 9 --retry-connrefused --retry-delay 1 "${JENKINS_URL}/computer/${NODE_NAME}/api/json?pretty=true" | grep 'numExecutors' | awk -F' : ' '{print $2}' | cut -d',' -f1)
-    # use it if we got a valid number (despite retry settings the curl above can still fail
-    [[ ${fetched_jenkins_executors} =~ '^[0-9]+$' ]] && jenkins_executors=${fetched_jenkins_executors}
+# The lookup needs read access to the Jenkins API, so an agent without it can set jenkins_executors in its environment instead.
+if [[ ! "${jenkins_executors}" =~ ^[1-9][0-9]*$ ]] ; then
+    jenkins_executors=1
+    if [[ ! -z ${JENKINS_URL+x} ]] && [[ ! -z ${NODE_NAME+x} ]] ; then
+        fetched_jenkins_executors=$(curl -s --retry 9 --retry-connrefused --retry-delay 1 "${JENKINS_URL}/computer/${NODE_NAME}/api/json?pretty=true" | grep 'numExecutors' | awk -F' : ' '{print $2}' | cut -d',' -f1)
+        # use it if we got a valid number (despite retry settings the curl above can still fail
+        [[ ${fetched_jenkins_executors} =~ ^[1-9][0-9]*$ ]] && jenkins_executors=${fetched_jenkins_executors}
+    fi
 fi
 
 # find host's available cores and mem
@@ -267,6 +270,7 @@ fi
 
 # hack: long-test does not handle limited CPUs
 if [ "${target}" != "long-test" ] ; then
+    echo "Limiting the container to ${docker_cpus} of ${cores} cpus, for ${jenkins_executors} executor(s) on this machine"
     docker_flags="--cpus=${docker_cpus} ${docker_flags}"
 fi
 
