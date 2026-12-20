@@ -536,11 +536,15 @@ def unstashCached(name) {
     unstash name: name
     return
   }
+  def workspaceRoot = env.WORKSPACE.substring(0, i)
   def cache = env.WORKSPACE.substring(0, i + buildDir.length()) + ".stash/${name}"
   // exit 0: copied from the cache, 3: this cell fills the cache, other: unstash only
   def status = sh label: "copying ${name} from the agent's stash cache...", returnStatus: true, script: """#!/bin/bash
       cache='${cache}' ; claim='${cache}.claim'
       mkdir -p "\$(dirname "\${cache}")" || exit 1
+      # no copies on a small disk: some agents have only a few GiB free
+      free_gib=\$(df --output=avail -B 1073741824 "\$(dirname "\${cache}")" | tail -1 | tr -d ' ')
+      [ -d "\${cache}" ] || [ "\${free_gib:-0}" -ge 20 ] || exit 4
       for i in \$(seq 1 120) ; do
         if [ -d "\${cache}" ] ; then
           cp -a "\${cache}/." . && exit 0
@@ -566,6 +570,8 @@ def unstashCached(name) {
   }
   if (3 == status) {
     sh label: "caching ${name} on the agent...", returnStatus: true, script: """#!/bin/bash
+        # and drop the copies of builds that have finished
+        find '${workspaceRoot}' -mindepth 3 -maxdepth 4 -type d -name .stash -mmin +1440 -prune -print -exec rm -rf {} +
         tmp="\$(mktemp -d '${cache}.XXXXXX')" && { { cp -a ./. "\${tmp}/" && mv -T "\${tmp}" '${cache}' ; } || rm -rf "\${tmp}" ; }
         rmdir '${cache}.claim'
       """
@@ -681,8 +687,6 @@ def cleanAgent(job_name, report = false) {
     // in the workspace prune any abandoned or uncleaned builds (CASSANDRA-20436)
     script += """
       find /home/jenkins/jenkins-*/workspace/ -mindepth 2 -maxdepth 2 -type d -regextype posix-extended -regex '.*/[0-9]+' -mtime +31 -print -exec rm -rf {} +
-      # and the stash caches of builds that have finished (see unstashCached)
-      find /home/jenkins/jenkins-*/workspace/ -mindepth 3 -maxdepth 3 -type d -name .stash -mmin +1440 -print -exec rm -rf {} +
     """
   }
   sh label: "cleaning agent for '${job_name}' on ${NODE_NAME}...", script: script, returnStatus: true
