@@ -114,28 +114,38 @@ pipeline {
           // this helps assure folk their parameters are correct and will be used (despite the earlier output about the configured job coordinates)
           echo "Printing parameters used for this build"
           ["Repository: ${params.repository}", "Branch: ${params.branch}", "Profile: ${params.profile}", "Custom Profile Regexp: ${params.profile_custom_regexp}", "Architecture: ${params.architecture}", "JDK: ${params.jdk}", "DTest Repository: ${params.dtest_repository}", "DTest Branch: ${params.dtest_branch}"].each { println it }
+          tasks() // once, before the parallel stages below use them
         }
       }
     }
-    stage('jar') {
-      // the jar stage executes only the 'jar' build step, via the build(…) function
-      // the results of these (per jdk, per arch) are then stashed and used for every other build and test step
-      steps {
-        script {
-          parallel(getJarTasks())
+    stage('jar and Tests') {
+      // the Tests get their agents ready while the jars build, and each cell waits for its stash, see waitForJar(…)
+      failFast true
+      parallel {
+        stage('jar') {
+          // the jar stage executes only the 'jar' build step, via the build(…) function
+          // the results of these (per jdk, per arch) are then stashed and used for every other build and test step
+          steps {
+            script {
+              parallel(getJarTasks())
+            }
+          }
         }
-      }
-    }
-    stage('Tests') {
-      // the Tests stage executes all other build and task steps.
-      // build steps are sent to the build(…) function, test steps sent to the test(…) function
-      // these steps are parameterised and split by the tasks() function
-      when {
-        expression { hasNonJarTasks() }
-      }
-      steps {
-        script {
-          parallel(tasks()['tests'])
+        stage('Tests') {
+          // the Tests stage executes all other build and task steps.
+          // build steps are sent to the build(…) function, test steps sent to the test(…) function
+          // these steps are parameterised and split by the tasks() function
+          when {
+            expression { hasNonJarTasks() }
+          }
+          steps {
+            script {
+              // starting a thousand branches keeps the controller busy for minutes, which would stall the jars'
+              // short steps, so wait until they are all on their long ones
+              waitUntil(initialRecurrencePeriod: 5000, quiet: true) { jarsBuilding >= getJarTasks().size() - 1 }
+              parallel(tasks()['tests'])
+            }
+          }
         }
       }
     }
@@ -188,6 +198,11 @@ def extractBuildXmlProperty(String xml, String name) {
 }
 
 @Field Map cachedTasks = null
+
+// The jar and Tests stages run in parallel: the jars count themselves here once on their long steps, and
+// record their stash once it is there
+@Field int jarsBuilding = 0
+@Field Map jarStashes = [:]
 
 def tasks() {
   if (null != cachedTasks) return cachedTasks
@@ -404,57 +419,76 @@ def filterConsoleOutput(String script) {
  * Renders build script into pipeline steps
  **/
 def build(command, cell) {
-  def build_script = ".build/docker/${command.script}"
   def maxAttempts = 2
   def attempt = 0
-  def nodeExclusion = ""
-  retry(maxAttempts) {
-    attempt++
-    node(getNodeLabel(command, cell) + nodeExclusion) {
-      nodeExclusion = "&&!${NODE_NAME}"
-      withEnv(cell.collect { k, v -> "${k}=${v}" }) {
-        ws("workspace/${JOB_NAME}/${BUILD_NUMBER}/${cell.step}/${cell.arch}/jdk-${cell.jdk}") {
+  if ("jar" == cell.step) {
+    // the jar retries on its agent: by then the Tests may hold every executor while they wait for its stash, so a
+    // second attempt would not get another one (see waitForJar)
+    node(getNodeLabel(command, cell)) {
+      retry(maxAttempts) {
+        attempt++
+        buildOnAgent(command, cell, attempt)
+      }
+    }
+  } else {
+    def nodeExclusion = ""
+    retry(maxAttempts) {
+      attempt++
+      node(getNodeLabel(command, cell) + nodeExclusion) {
+        nodeExclusion = "&&!${NODE_NAME}"
+        buildOnAgent(command, cell, attempt)
+      }
+    }
+  }
+}
+
+def buildOnAgent(command, cell, attempt) {
+  def build_script = ".build/docker/${command.script}"
+  withEnv(cell.collect { k, v -> "${k}=${v}" }) {
+    ws("workspace/${JOB_NAME}/${BUILD_NUMBER}/${cell.step}/${cell.arch}/jdk-${cell.jdk}") {
+      try {
+        fetchSource(cell.step, cell.arch, cell.jdk)
+        sh label: "checking Jenkinsfile validity", script: """
+            test -f .jenkins/Jenkinsfile || { echo "Invalid git fork/branch"; exit 1; }
+            grep -q "Jenkins CI declaration" .jenkins/Jenkinsfile || { echo "Only Cassandra 5.0+ supported"; exit 1; }
+          """
+        if ("jar" == cell.step) {
+          jarsBuilding++
+        }
+        fetchDockerImages("redhat" == cell.step ? ['almalinux-build'] : ['debian-build'])
+        def cell_suffix = "_jdk${cell.jdk}_${cell.arch}"
+        def logfile = "stage-logs/${JOB_NAME}_${BUILD_NUMBER}_${cell.step}${cell_suffix}_attempt${attempt}.log.xz"
+        def script_vars = "#!/bin/bash \n set -o pipefail ; " // pipe to tee needs pipefail
+        script_vars = "${script_vars} m2_dir=\'${WORKSPACE}/build/m2\'"
+        timeout(time: 1, unit: 'HOURS') {
           try {
-            fetchSource(cell.step, cell.arch, cell.jdk)
-            sh label: "checking Jenkinsfile validity", script: """
-                test -f .jenkins/Jenkinsfile || { echo "Invalid git fork/branch"; exit 1; }
-                grep -q "Jenkins CI declaration" .jenkins/Jenkinsfile || { echo "Only Cassandra 5.0+ supported"; exit 1; }
-              """
-            fetchDockerImages("redhat" == cell.step ? ['almalinux-build'] : ['debian-build'])
-            def cell_suffix = "_jdk${cell.jdk}_${cell.arch}"
-            def logfile = "stage-logs/${JOB_NAME}_${BUILD_NUMBER}_${cell.step}${cell_suffix}_attempt${attempt}.log.xz"
-            def script_vars = "#!/bin/bash \n set -o pipefail ; " // pipe to tee needs pipefail
-            script_vars = "${script_vars} m2_dir=\'${WORKSPACE}/build/m2\'"
-            timeout(time: 1, unit: 'HOURS') {
-              try {
-                def status = sh label: "RUNNING ${cell.step}...", script: filterConsoleOutput("${script_vars} ${build_script} ${cell.jdk} 2>&1 | tee >( xz -c > build/${logfile} )"), returnStatus: true
-                dir("build") {
-                  archiveArtifacts artifacts: "${logfile}", fingerprint: true
-                  copyToNightlies("${logfile}", "${cell.step}/jdk${cell.jdk}/${cell.arch}/")
-                }
-                if (0 != status) { error("Stage ${cell.step}${cell_suffix} failed with exit status ${status}") }
-                if ("jar" == cell.step) {
-                  _stash(cell)
-                }
-              } catch (exc) {
-                if ("org.jenkinsci.plugins.workflow.steps.FlowInterruptedException" == exc.getClass().getName()) {
-                  def descriptions = []
-                  for (def cause in exc.getCauses()) {
-                    echo "CauseOfInterruption: ${cause.getClass().getName()} - ${cause.getShortDescription()}"
-                    if (cause.getClass().getName().contains('CauseOfInterruption$UserInterruption')) {
-                      throw exc // user explicitly aborted — do not retry
-                    }
-                    descriptions.add(cause.getShortDescription())
-                  }
-                  error("Retryable interruption: ${descriptions.join(', ')}")
-                }
-                throw exc
-              }
+            def status = sh label: "RUNNING ${cell.step}...", script: filterConsoleOutput("${script_vars} ${build_script} ${cell.jdk} 2>&1 | tee >( xz -c > build/${logfile} )"), returnStatus: true
+            dir("build") {
+              archiveArtifacts artifacts: "${logfile}", fingerprint: true
+              copyToNightlies("${logfile}", "${cell.step}/jdk${cell.jdk}/${cell.arch}/")
             }
-          } finally {
-            cleanAgent(cell.step, true)
+            if (0 != status) { error("Stage ${cell.step}${cell_suffix} failed with exit status ${status}") }
+            if ("jar" == cell.step) {
+              _stash(cell)
+              jarStashes["${cell.arch}_${cell.jdk}".toString()] = true
+            }
+          } catch (exc) {
+            if ("org.jenkinsci.plugins.workflow.steps.FlowInterruptedException" == exc.getClass().getName()) {
+              def descriptions = []
+              for (def cause in exc.getCauses()) {
+                echo "CauseOfInterruption: ${cause.getClass().getName()} - ${cause.getShortDescription()}"
+                if (cause.getClass().getName().contains('CauseOfInterruption$UserInterruption')) {
+                  throw exc // user explicitly aborted — do not retry
+                }
+                descriptions.add(cause.getShortDescription())
+              }
+              error("Retryable interruption: ${descriptions.join(', ')}")
+            }
+            throw exc
           }
         }
+      } finally {
+        cleanAgent(cell.step, true)
       }
     }
   }
@@ -523,7 +557,16 @@ def fetchSource(stage, arch, jdk) {
     checkout changelog: false, scm: scmGit(branches: [[name: params.branch ?: 'trunk']], extensions: [cloneOption(depth: 1, noTags: true, reference: '', shallow: true)], userRemoteConfigs: [[url: params.repository]])
     sh "mkdir -p build/stage-logs"
   } else {
+    waitForJar("${arch}_${jdk}")
     unstashCached("${arch}_${jdk}")
+  }
+}
+
+// A jar that fails ends the wait: failFast interrupts the Tests stage. The timeout only bounds the unforeseen, a cell
+// holding its executor all the while.
+def waitForJar(name) {
+  timeout(time: 30, unit: 'MINUTES') {
+    waitUntil(initialRecurrencePeriod: 15000, quiet: true) { jarStashes[name.toString()] == true }
   }
 }
 
@@ -646,7 +689,8 @@ def getNodeLabel(command, cell) {
     // those jenkins agents need to be manually configured to have the "cassandra-amd64-large-dedicated" label
     label = "${label}-dedicated"
   }
-  echo "using node label: ${label}"
+  // no echo of it: a step in every one of over a thousand branches before they get a node, and Jenkins shows the
+  // label while a branch waits for one
   return label
 }
 
