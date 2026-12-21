@@ -654,6 +654,11 @@ def testScriptVars(command, cell) {
   if ("cqlsh-test" == cell.step) {
     script_vars = "${script_vars} cython=\'${cell.cython}\'"
   }
+  // the old versions ccm compiles for upgrade dtests are kept for the agent's next cells, see .build/docker/_ccm_cache.sh
+  def workspaceRoot = agentWorkspaceRoot()
+  if (isCanonical() && null != workspaceRoot && cell.step.startsWith("dtest-upgrade")) {
+    script_vars = "${script_vars} ccm_cache_dir=\'${workspaceRoot}/.ccm-cache\'"
+  }
   return fetchDTestsSource(command, script_vars)
 }
 
@@ -745,6 +750,7 @@ def cleanAgent(job_name, report = false) {
       if once clean ; then
         ${cleanAgentDockerScript(agentScriptsUrl)}
         find /home/jenkins/jenkins-*/workspace/ -mindepth 2 -maxdepth 2 -type d -regextype posix-extended -regex '.*/[0-9]+' -mtime +31 -print -exec rm -rf {} +
+        ${pruneCcmCacheScript()}
       fi
     """
   }
@@ -779,6 +785,24 @@ def onceShell() {
         find '${dir}' -mindepth 1 -maxdepth 1 -mmin +60 -delete 2>/dev/null
         mkdir "${dir}/\$1.\$(( \$(date +%s) / 1800 ))" 2>/dev/null
       }
+    """
+}
+
+// The ccm cache keeps each version's latest compile, unless no cell has used it for a week, and the others for a day
+def pruneCcmCacheScript() {
+  def workspaceRoot = agentWorkspaceRoot()
+  if (null == workspaceRoot) {
+    return ""
+  }
+  return """
+        for latest in '${workspaceRoot}'/.ccm-cache/*/*/*/latest ; do
+          [ -L "\${latest}" ] || continue
+          if [ -n "\$(find "\${latest}" -maxdepth 0 -mtime +7)" ] ; then
+            rm -rf "\${latest%/latest}"
+          else
+            find "\${latest%/latest}" -mindepth 1 -maxdepth 1 -mmin +1440 ! -name latest ! -name "\$(readlink "\${latest}")" -exec rm -rf {} +
+          fi
+        done
     """
 }
 

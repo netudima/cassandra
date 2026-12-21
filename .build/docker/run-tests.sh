@@ -366,7 +366,14 @@ docker exec --user root ${container_name} bash -c "\${CASSANDRA_DIR}/.build/dock
 docker exec --user root ${container_name} update-alternatives --set python /usr/bin/python${python_version} | tee -a ${logfile}
 docker exec --user root ${container_name} update-alternatives --set python3 /usr/bin/python${python_version} | tee -a ${logfile}
 
+ccm_cache=
 if [ -n "${DTEST_TMPDIR_LOCAL}" ] && [[ "${target}" =~ ^dtest-upgrade ]] ; then
+    # with ccm_cache_dir set, start with the old versions ccm compiled in earlier runs on this machine
+    if [ -n "${ccm_cache_dir}" ] ; then
+        ccm_cache="${ccm_cache_dir}/${image_tag}/jdk${java_version}"
+        mkdir -p "${DTEST_TMPDIR_LOCAL}/.ccm/repository"
+        "${cassandra_dir}/.build/docker/_ccm_cache.sh" seed "${ccm_cache}" "${DTEST_TMPDIR_LOCAL}/.ccm/repository" | tee -a ${logfile}
+    fi
     # prepopulate a tmp ccm repository directory, if running dtest-upgrade tests
     docker exec --user cassandra ${container_name} bash -c "\${CASSANDRA_DIR}/.build/docker/_copy_ccm_repositories.sh" | tee -a ${logfile}
     trap 'nohup rm -rf "${DTEST_TMPDIR_LOCAL}/.ccm/repository" >/dev/null 2>&1 &' EXIT
@@ -377,6 +384,8 @@ set -o pipefail
 docker exec --user cassandra ${container_name} bash -c "${docker_command}" | tee -a ${logfile}
 status=$?
 set +o pipefail
+
+[ -z "${ccm_cache}" ] || "${cassandra_dir}/.build/docker/_ccm_cache.sh" save "${ccm_cache}" "${DTEST_TMPDIR_LOCAL}/.ccm/repository" | tee -a ${logfile}
 
 # the container's own memory cgroup counts OOM kills of anything inside it (e.g. a forked test JVM, which is otherwise
 # reported only as "exited abnormally"); read it now, the container is removed once stopped
