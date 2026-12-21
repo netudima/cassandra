@@ -349,7 +349,20 @@ docker_id=$(docker run --name ${container_name} ${docker_flags} ${docker_envs} $
 
 echo "Running container ${container_name} ${docker_id} using image ${image_name}"
 
-docker exec --user root ${container_name} bash -c "\${CASSANDRA_DIR}/.build/docker/_create_user.sh cassandra $(id -u) $(id -g)" | tee -a ${logfile}
+# the image's maven repository and gradle wrapper are only needed to build: not once CI's stash brings the resolved
+# dependencies (see .build/run-tests.sh), unless the target builds Cassandra again, or older versions of it
+build_caches=true
+if [ -f "${build_dir}/deps-resolved" ] ; then
+    case ${test_target/-repeat/} in
+        "stress-test" | "fqltool-test" | "sstableloader-test" | "build_dtest_jars" | jvm-dtest-upgrade* | dtest-upgrade*)
+        ;;
+        *)
+            build_caches=false
+        ;;
+    esac
+fi
+
+docker exec --user root ${container_name} bash -c "\${CASSANDRA_DIR}/.build/docker/_create_user.sh cassandra $(id -u) $(id -g) ${build_caches}" | tee -a ${logfile}
 docker exec --user root ${container_name} update-alternatives --set python /usr/bin/python${python_version} | tee -a ${logfile}
 docker exec --user root ${container_name} update-alternatives --set python3 /usr/bin/python${python_version} | tee -a ${logfile}
 
