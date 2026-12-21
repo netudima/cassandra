@@ -217,6 +217,7 @@ def tasks() {
   ]
   buildSteps.each() {
     it.value.put('type', 'build')
+    it.value.put('mavenCache', true)
     if (!it.value['size']) {
         it.value.put('size', 'small')
     }
@@ -229,20 +230,21 @@ def tasks() {
      // Splits can also be poorly balanced: splitting or renaming test classes is the best tactic.
      // On unsaturated systems 10 minutes per split is optimal, higher with saturation
      //   (some buffer on the heaviest split under the 1h max is required, ref `timeout(…)` in `test(…)`)
+     // mavenCache: the step builds Cassandra again, so it needs the jar's maven cache, see `_stash(…)`
     'cqlsh-test': [splits: 1],
-    'fqltool-test': [splits: 1, size: 'small'],
-    'sstableloader-test': [splits: 1, size: 'small'],
+    'fqltool-test': [splits: 1, size: 'small', mavenCache: true],
+    'sstableloader-test': [splits: 1, size: 'small', mavenCache: true],
     'test-cdc': [splits: 20],
     'test': [splits: 20],
     'test-latest': [splits: 20],
     'test-compression': [splits: 20],
-    'stress-test': [splits: 1, size: 'small'],
+    'stress-test': [splits: 1, size: 'small', mavenCache: true],
     'test-burn': [splits: 6],
     'long-test': [splits: 4],
     'test-oa': [splits: 20],
     'test-system-keyspace-directory': [splits: 20],
     'jvm-dtest': [splits: 22],
-    'jvm-dtest-upgrade': [splits: 6],
+    'jvm-dtest-upgrade': [splits: 6, mavenCache: true],
     'simulator-dtest': [splits: 2, size: 'large'],
     'dtest': [splits: 64, size: 'large'],
     'dtest-novnode': [splits: 64, size: 'large'],
@@ -447,7 +449,7 @@ def buildOnAgent(command, cell, attempt) {
   withEnv(cell.collect { k, v -> "${k}=${v}" }) {
     ws("workspace/${JOB_NAME}/${BUILD_NUMBER}/${cell.step}/${cell.arch}/jdk-${cell.jdk}") {
       try {
-        fetchSource(cell.step, cell.arch, cell.jdk)
+        fetchSource(cell.step, cell.arch, cell.jdk, command.mavenCache)
         sh label: "checking Jenkinsfile validity", script: """
             test -f .jenkins/Jenkinsfile || { echo "Invalid git fork/branch"; exit 1; }
             grep -q "Jenkins CI declaration" .jenkins/Jenkinsfile || { echo "Only Cassandra 5.0+ supported"; exit 1; }
@@ -470,7 +472,6 @@ def buildOnAgent(command, cell, attempt) {
             if (0 != status) { error("Stage ${cell.step}${cell_suffix} failed with exit status ${status}") }
             if ("jar" == cell.step) {
               _stash(cell)
-              jarStashes["${cell.arch}_${cell.jdk}".toString()] = true
             }
           } catch (exc) {
             if ("org.jenkinsci.plugins.workflow.steps.FlowInterruptedException" == exc.getClass().getName()) {
@@ -507,7 +508,7 @@ def test(command, cell) {
       withEnv(cell.collect { k, v -> "${k}=${v}" }) {
         ws("workspace/${JOB_NAME}/${BUILD_NUMBER}/${cell.step}/${cell.arch}/jdk-${cell.jdk}/python-${cell.python}") {
           try {
-            fetchSource(cell.step, cell.arch, cell.jdk)
+            fetchSource(cell.step, cell.arch, cell.jdk, command.mavenCache)
             fetchDockerImages(['ubuntu-test'])
             def cell_suffix = "_jdk${cell.jdk}_python_${cell.python}_${cell.cython}_${cell.arch}_${cell.split}_${splits}"
             def logfile = "stage-logs/${JOB_NAME}_${BUILD_NUMBER}_${cell.step}${cell_suffix}_attempt${attempt}.log.xz"
@@ -551,7 +552,7 @@ def test(command, cell) {
   }
 }
 
-def fetchSource(stage, arch, jdk) {
+def fetchSource(stage, arch, jdk, mavenCache) {
   cleanAgent(stage)
   if ("jar" == stage) {
     checkout changelog: false, scm: scmGit(branches: [[name: params.branch ?: 'trunk']], extensions: [cloneOption(depth: 1, noTags: true, reference: '', shallow: true)], userRemoteConfigs: [[url: params.repository]])
@@ -559,6 +560,10 @@ def fetchSource(stage, arch, jdk) {
   } else {
     waitForJar("${arch}_${jdk}")
     unstashCached("${arch}_${jdk}")
+    if (mavenCache) {
+      waitForJar("${arch}_${jdk}_m2")
+      unstashCached("${arch}_${jdk}_m2")
+    }
   }
 }
 
@@ -800,20 +805,28 @@ def logAgentInfoScript(agentScriptsUrl) {
   return script
 }
 
+// `ant jar` resolved the dependencies (build-test depends on resolver-dist-lib), so the marker lets the test cells
+// skip resolving them again, see .build/run-tests.sh. Only the cells that build again need the maven cache, which
+// has a stash of its own (see mavenCache). The Accord build output stays: the dtests' byteman checks read its jar.
 def _stash(cell) {
-  sh label: "check stash size...", script: """
+  def name = "${cell.arch}_${cell.jdk}".toString()
+  sh label: "preparing the stash...", script: """
       { set +x; } 2>/dev/null
+      touch build/deps-resolved
       free_gib=\$(df --output=avail -B 1073741824 / | tail -1 | tr -d ' ')
-      # stash's default excludes leave out .git
-      sizes=\$(du -ab -d 3 --exclude=.git . | sort -rn)
+      # as stashed below, and stash's default excludes leave out .git
+      sizes=\$(du -ab -d 3 --exclude=.git --exclude=.gradle . | sort -rn)
       stash_gb=\$(echo "\${sizes}" | head -1 | awk '{printf "%.1f", \$1/1024/1024/1024}')
-      echo "stash size: \${stash_gb}G (node free: \${free_gib}Gi), its largest parts (each also counted in its parents):"
+      echo "stash size: \${stash_gb}G with build/m2, stashed apart (node free: \${free_gib}Gi), its largest parts (each also counted in its parents):"
       echo "\${sizes}" | sed -n '2,31p' | awk '{printf "%7.1fM %s\\n", \$1/1024/1024, \$2}'
       if [ "\${free_gib}" -le 10 ] ; then
         echo "WARNING: only \${free_gib}Gi free on the node after building stash (\${stash_gb}G) — review jnlp's resourceLimitEphemeralStorage in .jenkins/k8s/jenkins-deployment.yaml"
       fi
     """
-  stash name: "${cell.arch}_${cell.jdk}"
+  stash name: name, excludes: 'build/m2/**,modules/accord/**/.gradle/**'
+  jarStashes[name] = true
+  stash name: "${name}_m2", includes: 'build/m2/**'
+  jarStashes["${name}_m2".toString()] = true
 }
 
 // One line per cell, for the split balance table .build/ci/cell_balance.py puts in ci_summary.html.
