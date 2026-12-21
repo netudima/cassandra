@@ -662,7 +662,7 @@ def buildJVMDTestJars(cell, script_vars, logfile) {
 
 def fetchDockerImages(dockerfiles) {
   // prefetch, from apache jfrog, reduces risking dockerhub pull rate limits
-  // also prefetch alpine:latest as its used as a utility in the scripts
+  // also prefetch alpine as its used as a utility in the scripts
   def dockerfilesVar = dockerfiles.join(' ')
   sh label: "fetching docker images...", script: """#!/bin/bash
       for dockerfile in ${dockerfilesVar} ; do
@@ -672,7 +672,10 @@ def fetchDockerImages(dockerfiles) {
           docker pull -q apache.jfrog.io/cassan-docker/\${image_name} &
         fi
       done
-      docker pull -q apache.jfrog.io/cassan-docker/alpine:3.19.1 &
+      alpine_image="apache.jfrog.io/cassan-docker/alpine:3.19.1"
+      if ! ( [[ "" != "\$(docker images -q \${alpine_image} 2>/dev/null)" ]] ) ; then
+        docker pull -q \${alpine_image} &
+      fi
       wait
       # debug how much space the images have taken.  df reports the node's filesystem: an emptyDir has no
       # size of its own, so this sees node pressure coming, never the docker-storage sizeLimit
