@@ -465,14 +465,19 @@ def buildOnAgent(command, cell, attempt) {
         timeout(time: 1, unit: 'HOURS') {
           try {
             def status = sh label: "RUNNING ${cell.step}...", script: filterConsoleOutput("${script_vars} ${build_script} ${cell.jdk} 2>&1 | tee >( xz -c > build/${logfile} )"), returnStatus: true
-            dir("build") {
-              archiveArtifacts artifacts: "${logfile}"
-              copyToNightlies("${logfile}", "${cell.step}/jdk${cell.jdk}/${cell.arch}/")
+            try {
+              // the Tests wait for the jar's stash, and its log can wait: both steps that keep the log are slow while
+              // the Tests start their branches
+              if (0 == status && "jar" == cell.step) {
+                _stash(cell)
+              }
+            } finally {
+              dir("build") {
+                archiveArtifacts artifacts: "${logfile}"
+                copyToNightlies("${logfile}", "${cell.step}/jdk${cell.jdk}/${cell.arch}/")
+              }
             }
             if (0 != status) { error("Stage ${cell.step}${cell_suffix} failed with exit status ${status}") }
-            if ("jar" == cell.step) {
-              _stash(cell)
-            }
           } catch (exc) {
             if ("org.jenkinsci.plugins.workflow.steps.FlowInterruptedException" == exc.getClass().getName()) {
               def descriptions = []
