@@ -769,8 +769,11 @@ def _stash(cell) {
   sh label: "check stash size...", script: """
       { set +x; } 2>/dev/null
       free_gib=\$(df --output=avail -B 1073741824 / | tail -1 | tr -d ' ')
-      stash_gb=\$(du -sb ${WORKSPACE} | awk '{printf "%.1f", \$1/1024/1024/1024}')
-      echo "stash size: \${stash_gb}G (node free: \${free_gib}Gi)"
+      # stash's default excludes leave out .git
+      sizes=\$(du -ab -d 3 --exclude=.git . | sort -rn)
+      stash_gb=\$(echo "\${sizes}" | head -1 | awk '{printf "%.1f", \$1/1024/1024/1024}')
+      echo "stash size: \${stash_gb}G (node free: \${free_gib}Gi), its largest parts (each also counted in its parents):"
+      echo "\${sizes}" | sed -n '2,31p' | awk '{printf "%7.1fM %s\\n", \$1/1024/1024, \$2}'
       if [ "\${free_gib}" -le 10 ] ; then
         echo "WARNING: only \${free_gib}Gi free on the node after building stash (\${stash_gb}G) — review jnlp's resourceLimitEphemeralStorage in .jenkins/k8s/jenkins-deployment.yaml"
       fi
