@@ -570,17 +570,21 @@ def waitForJar(name) {
   }
 }
 
+// Where the agent keeps the workspaces of all builds, or null outside a cell's own workspace
+def agentWorkspaceRoot() {
+  def i = env.WORKSPACE.indexOf("/${JOB_NAME}/${BUILD_NUMBER}/")
+  return i < 0 ? null : env.WORKSPACE.substring(0, i)
+}
+
 // The cells of a build on an agent share a copy of each stash in the build's directory, so the controller sends
 // a stash once per agent instead of once per cell. Only the canonical agents run many cells each.
 def unstashCached(name) {
-  def buildDir = "/${JOB_NAME}/${BUILD_NUMBER}/"
-  def i = env.WORKSPACE.indexOf(buildDir)
-  if (!isCanonical() || i < 0) {
+  def workspaceRoot = agentWorkspaceRoot()
+  if (!isCanonical() || null == workspaceRoot) {
     unstash name: name
     return
   }
-  def workspaceRoot = env.WORKSPACE.substring(0, i)
-  def cache = env.WORKSPACE.substring(0, i + buildDir.length()) + ".stash/${name}"
+  def cache = "${workspaceRoot}/${JOB_NAME}/${BUILD_NUMBER}/.stash/${name}"
   // exit 0: copied from the cache, 3: this cell fills the cache, other: unstash only
   def status = sh label: "copying ${name} from the agent's stash cache...", returnStatus: true, script: """#!/bin/bash
       cache='${cache}' ; claim='${cache}.claim'
@@ -714,30 +718,55 @@ def copyToNightlies(sourceFiles, remoteDirectory='') {
 // One best-effort sh step: the controller processes a build's steps serially, and over a thousand cells issue
 // enough of them to make that the build's bottleneck.
 // report: log the agent's disk usage as the run left it, so only when called after the run.
+// The agent-wide work runs at most once per agent every half hour, see onceShell.
 def cleanAgent(job_name, report = false) {
   def agentScriptsUrl = "https://raw.githubusercontent.com/apache/cassandra-builds/trunk/jenkins-dsl/agent_scripts/"
   // get any public IP which is more helpful correlating back to the cloud instance
   def script = """#!/bin/bash
       set +e
       hostname ; curl -sm 10 ifconfig.me ; echo
-    """
+    """ + onceShell()
   if (isCanonical()) {
-    script += cleanAgentDockerScript(agentScriptsUrl)
+    // prune docker, and in the workspace any abandoned or uncleaned builds (CASSANDRA-20436)
+    script += """
+      if once clean ; then
+        ${cleanAgentDockerScript(agentScriptsUrl)}
+        find /home/jenkins/jenkins-*/workspace/ -mindepth 2 -maxdepth 2 -type d -regextype posix-extended -regex '.*/[0-9]+' -mtime +31 -print -exec rm -rf {} +
+      fi
+    """
   }
   if (report) {
     script += logAgentInfoScript(agentScriptsUrl)
   }
-  if (isCanonical()) {
-    // in the workspace prune any abandoned or uncleaned builds (CASSANDRA-20436)
-    script += """
-      find /home/jenkins/jenkins-*/workspace/ -mindepth 2 -maxdepth 2 -type d -regextype posix-extended -regex '.*/[0-9]+' -mtime +31 -print -exec rm -rf {} +
+  // exit status 0: there is an agent report to copy
+  script += """
+      ls *-disk-usage-stats.txt >/dev/null 2>&1
     """
-  }
-  sh label: "cleaning agent for '${job_name}' on ${NODE_NAME}...", script: script, returnStatus: true
-  if (report && isCanonical()) {
+  def status = sh label: "cleaning agent for '${job_name}' on ${NODE_NAME}...", script: script, returnStatus: true
+  if (report && isCanonical() && 0 == status) {
     copyToNightlies("*-disk-usage-stats.txt", "cassandra/ci-cassandra.apache.org/agents/${NODE_NAME}/disk-usage/")
   }
   cleanWs()
+}
+
+// For cleanAgent's script: `once <name>` is true for the first cell on the agent to ask in each half hour, as the
+// agents with many executors would otherwise repeat their agent-wide work for each cell. Always true outside a
+// cell's own workspace.
+def onceShell() {
+  def workspaceRoot = agentWorkspaceRoot()
+  if (null == workspaceRoot) {
+    return """
+      once() { true ; }
+    """
+  }
+  def dir = "${workspaceRoot}/.agent-maintenance"
+  return """
+      once() {
+        mkdir -p '${dir}' || return 0
+        find '${dir}' -mindepth 1 -maxdepth 1 -mmin +60 -delete 2>/dev/null
+        mkdir "${dir}/\$1.\$(( \$(date +%s) / 1800 ))" 2>/dev/null
+      }
+    """
 }
 
 def cleanAgentDockerScript(agentScriptsUrl) {
@@ -757,9 +786,12 @@ def logAgentInfoScript(agentScriptsUrl) {
       df -h /
     """
   if (isCanonical()) {
+    // its du of the whole disk takes half a minute on the agents with many executors
     script += """
-      wget -q ${agentScriptsUrl}/agent_report.sh
-      bash -x agent_report.sh | tee -a \$(date +"%Y%m%d%H%M")-disk-usage-stats.txt
+      if once report ; then
+        wget -q ${agentScriptsUrl}/agent_report.sh
+        bash -x agent_report.sh | tee -a \$(date +"%Y%m%d%H%M")-disk-usage-stats.txt
+      fi
     """
   }
   return script
